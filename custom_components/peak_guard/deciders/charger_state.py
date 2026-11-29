@@ -236,6 +236,46 @@ class ChargerView:
             and (reported - started).total_seconds() >= EV_STALE_REPORT_GRACE_S
         )
 
+    def stale_charging_after_stop(self, now: datetime) -> bool:
+        """True als de laadstatus 'charging'/'starting' een overblijfsel van
+        vóór de eigen stop is — de tegenhanger van stale_stopped_after_start.
+
+        Peak Guard stopte de wagen minder dan EV_STALE_STOPPED_S geleden en
+        startte hem niet opnieuw (stopped_by_pg_not_restarted), en de
+        integratie meldde sindsdien geen nieuwe laadstatus. Echt is een
+        'charging' die na de stop veranderde (last_changed) of minstens
+        EV_STALE_REPORT_GRACE_S na de stop (opnieuw) gemeld werd
+        (last_reported): manueel herstart in de app, of de stop werkte niet.
+        """
+        guard = self._guard()
+        if not self.stopped_by_pg_not_restarted() or guard.turned_off_at is None:
+            return False
+        stopped = guard.turned_off_at
+        if not 0 <= (now - stopped).total_seconds() < EV_STALE_STOPPED_S:
+            return False
+        charge_state, st = self.charge_state_with_state()
+        if charge_state not in ("charging", "starting"):
+            return False
+        reported = getattr(st, "last_reported", None) or getattr(st, "last_updated", None)
+        changed = getattr(st, "last_changed", None) or reported
+        if isinstance(changed, datetime) and changed > stopped:
+            return False
+        return not (
+            isinstance(reported, datetime)
+            and (reported - stopped).total_seconds() >= EV_STALE_REPORT_GRACE_S
+        )
+
+    def charging_reported_since(self, since: Optional[datetime]) -> bool:
+        """De laadstatus werd 'charging'/'starting' na since (last_changed):
+        de wagen meldde zelf dat hij laadde."""
+        if since is None:
+            return False
+        charge_state, st = self.charge_state_with_state()
+        if charge_state not in ("charging", "starting"):
+            return False
+        changed = getattr(st, "last_changed", None)
+        return isinstance(changed, datetime) and changed > since
+
     def charging_for_control(self, now: datetime) -> bool:
         """Laadt de wagen, voor het bijsturen van een lopende lading?
 

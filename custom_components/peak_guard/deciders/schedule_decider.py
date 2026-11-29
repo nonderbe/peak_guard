@@ -26,15 +26,12 @@ import logging
 import math
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 
 from ..const import (
-    CONF_BUFFER_WATTS,
-    CONF_PEAK_SENSOR,
-    DEFAULT_BUFFER_WATTS,
     DEFAULT_EV_MAX_AMPERE,
     SCHEDULE_SENSOR_STALE_S,
     SCHEDULE_SOC_RESEND_S,
@@ -51,11 +48,11 @@ from ..models import (
     ScheduleEntry,
 )
 from ..schedule import ActiveResult, evaluate_entry, normalize_state, sensor_entities
-from ..utils import effective_peak_w
-from .base import BaseDecider, read_power_w, read_sensor
+from .base import BaseDecider, read_sensor
 
 if TYPE_CHECKING:
     from ..avoided_peak_tracker import PeakAvoidTracker, SolarShiftTracker
+    from ..quarter_budget import PeakBudget
     from .ev_guard import EVGuard
 
 _LOGGER = logging.getLogger(__name__)
@@ -77,7 +74,10 @@ def _parse_dt(value) -> Optional[datetime]:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
-_DT_FIELDS = ("started_at", "soc_sent_at", "unplanned_since", "retry_after", "current_retry_after")
+_DT_FIELDS = (
+    "started_at", "soc_sent_at", "unplanned_since", "retry_after", "current_retry_after",
+    "pg_stop_seen_at",
+)
 # Na zoveel turn_on's zonder dat de EV echt begint te laden: pauze.
 SCHEDULE_MAX_START_ATTEMPTS = 3
 SCHEDULE_START_BACKOFF_S = 1800.0
@@ -104,6 +104,10 @@ class ScheduleRunState:
     start_attempts:      int = 0
     retry_after:         Optional[datetime] = None
     current_retry_after: Optional[datetime] = None
+    # Piekstops na een start die nog niet als gelukt of mislukt gezien was:
+    # zo'n start telt niet als poging (begrensd, zie _note_peak_interruption).
+    peak_interrupted:    int = 0
+    pg_stop_seen_at:     Optional[datetime] = None
     status:              str = ""
     detail:              str = ""
 
@@ -163,6 +167,10 @@ class ScheduleDecider(BaseDecider):
         self._startup_until: Optional[datetime] = None
         # Verwijderde items met een actief venster: volgende iteratie afsluiten.
         self._ending: List[tuple] = []
+        # Kwartierbudget van de piek-cascade (PeakDecider.budget_for); None:
+        # enkel de momentane regel.
+        self._budget_fn: Optional[Callable[[float, datetime], Optional["PeakBudget"]]] = None
+        self._budget_fn_warned = False
 
     # ------------------------------------------------------------------ #
     #  Configuratie en persistentie                                        #
@@ -397,15 +405,46 @@ class ScheduleDecider(BaseDecider):
                 )
         return persist
 
-    def _allowance_w(self, consumption: Optional[float], own_draw_w: float) -> Optional[float]:
-        """Vermogen (W) dat dit apparaat mag trekken zonder de piekgrens − buffer te raken."""
+    def set_budget_fn(
+        self, fn: Optional[Callable[[float, datetime], Optional["PeakBudget"]]]
+    ) -> None:
+        self._budget_fn = fn
+
+    def _no_room_status(self) -> str:
+        if self._budget_fn is None:
+            return "geen kwartierbudget gekoppeld (interne fout)"
+        return "wacht op verbruik- of piek-sensor"
+
+    def _allowance(
+        self, consumption: Optional[float], own_draw_w: float, now: datetime,
+    ) -> Optional[Tuple[float, str]]:
+        """(vermogen in W dat dit apparaat mag trekken, uitleg), of None.
+
+        Zelfde ruimte als de piekherstel-regel: wat het kwartier nog toelaat
+        (nooit meer dan piekgrens − buffer, want de lading loopt het volgende
+        kwartier in) min het huisverbruik op het hoogste van momentaan en het
+        minuutgemiddelde. Zo start of verhoogt het schema niet boven wat de
+        piek-cascade meteen weer zou afsnoeien (PeakBudget.room_w). Zonder
+        bruikbaar kwartierbegin is dat de momentane regel: piekgrens − buffer
+        − huisverbruik. None: geen verbruik, geen piek-sensor of geen budget.
+        """
         if consumption is None:
             return None
-        raw_peak = read_power_w(self.hass, self.config.get(CONF_PEAK_SENSOR))
-        if raw_peak is None:
+        if self._budget_fn is None:
+            if not self._budget_fn_warned:
+                self._budget_fn_warned = True
+                _LOGGER.error("Peak Guard [SCHEMA]: geen kwartierbudget gekoppeld (set_budget_fn) — het schema start niets")
             return None
-        buffer = float(self.config.get(CONF_BUFFER_WATTS, DEFAULT_BUFFER_WATTS))
-        return effective_peak_w(raw_peak) - buffer - (consumption - own_draw_w)
+        budget = self._budget_fn(consumption, now)
+        if budget is None:
+            return None
+        house = budget.restore_power_w - own_draw_w
+        if budget.on_budget and budget.allowed_w < budget.limit_w:
+            basis = f"kwartier laat nog {budget.allowed_w:.0f} W toe − huisverbruik {house:.0f} W"
+        else:
+            # Licht kwartier of geen kwartierbegin: de grens zelf begrenst.
+            basis = f"piekgrens − buffer {budget.limit_w:.0f} W − huisverbruik {house:.0f} W"
+        return budget.room_w(own_draw_w), basis
 
     def _drop_peak_snapshot(self, entry: ScheduleEntry, now: datetime) -> bool:
         if self._peak_snapshots.pop(entry.entity_id, None) is None:
@@ -453,6 +492,7 @@ class ScheduleDecider(BaseDecider):
             rs.target_soc = None
             rs.start_attempts = 0
             rs.retry_after = None
+            rs.peak_interrupted = 0
             _LOGGER.info("Peak Guard [SCHEMA]: '%s' laadvenster gestart (%s)", dev.name, res.label)
             changed = True
         elif not res.active and rs.active:
@@ -548,11 +588,27 @@ class ScheduleDecider(BaseDecider):
 
         # Bewust enkel wat de wagen meldt (niet charging_for_control): de
         # startbevestiging en de back-off moeten een mislukte start zien.
-        charging = ev.is_charging(dev)
+        # Behalve een 'charging' van vóór een stop door Peak Guard (bv. de
+        # piek-cascade): een Tesla meldt die tot de volgende poll (~10 min).
+        # Zonder deze regel stuurde het schema een set_value naar een
+        # stilstaande wagen en wiste het de stop (last_switch_state = True) —
+        # veldlog 2026-11-28/29. Een nieuwe melding na de stop (manueel
+        # herstart) telt wel.
+        view = ev.view(dev)
+        pg_stopped = view.stopped_by_pg_not_restarted()
+        charging = ev.is_charging(dev) and not view.stale_charging_after_stop(now)
+        if not charging and self._note_peak_interruption(
+            rs, guard, pg_stopped, view.charging_reported_since(guard.turned_on_at),
+        ):
+            changed = True
         voltage = ev.voltage(dev)
         hw_min = ev.hw_min_amps(dev)
         max_a = float(entry.max_current or dev.max_value or DEFAULT_EV_MAX_AMPERE)
-        allowance = self._allowance_w(consumption, ev.charging_draw_w(dev, now))
+        # Een door Peak Guard gestopte wagen trekt niets, ook al schat
+        # charging_draw_w nog de oude stroom (verouderde laadstatus).
+        own_w = 0.0 if (pg_stopped and not charging) else ev.charging_draw_w(dev, now)
+        room = self._allowance(consumption, own_w, now)
+        allowance, basis = room if room is not None else (None, "")
         amps_allowed = (
             None if allowance is None
             else int(min(max_a, math.floor(allowance / voltage)))
@@ -581,6 +637,7 @@ class ScheduleDecider(BaseDecider):
             await self._ensure_soc(entry, rs, target, now, "doel laadvenster")
             rs.start_attempts = 0
             rs.retry_after = None
+            rs.peak_interrupted = 0
             if not rs.started_by_schedule:
                 rs.started_by_schedule = True
                 changed = True
@@ -591,19 +648,19 @@ class ScheduleDecider(BaseDecider):
             if current is None:
                 current = guard.last_sent_amps
             rs.detail = await self._adjust_current(
-                entry, rs, guard, current, amps_allowed, allowance, max_a, consumption, now,
+                entry, rs, guard, current, amps_allowed, allowance, basis, max_a, now,
             )
             shown = guard.last_sent_amps if guard.last_sent_amps is not None else current
             rs.status = f"laden{f' {shown:.0f} A' if shown is not None else ''} tot {target}%"
             return changed
 
         if amps_allowed is None:
-            rs.status = "wacht op verbruik- of piek-sensor"
+            rs.status = self._no_room_status()
             return changed
         if amps_allowed < hw_min:
             rs.status = "wacht op piekruimte"
             rs.detail = (
-                f"ruimte {allowance:.0f} W → {amps_allowed} A, "
+                f"ruimte {allowance:.0f} W ({basis}) → {amps_allowed} A, "
                 f"minimum laadstroom is {hw_min:.0f} A"
             )
             return changed
@@ -644,10 +701,51 @@ class ScheduleDecider(BaseDecider):
             rs.status = skip
         return changed
 
+    @staticmethod
+    def _note_peak_interruption(
+        rs: ScheduleRunState, guard, pg_stopped: bool, charged_after_start: bool,
+    ) -> bool:
+        """Een stop door Peak Guard na een start die nog niet als ladend
+        gezien was: die start telt niet als mislukte poging.
+
+        De piek-cascade schakelt enkel een wagen af die volgens haar laadt;
+        met de Tesla-poll van ~10 min zag het schema het laden vaak niet vóór
+        die stop (veldlog 2026-11-29 12:01: valse waarschuwing 'begint niet
+        te laden na 3 pogingen', 30 min back-off). Bewijs dat de start lukte
+        is het niet: de piekregel telt een wagen die niet startte tot de
+        volgende poll ook als ladend. Daarom begrensd op
+        SCHEDULE_MAX_START_ATTEMPTS zulke stops tot het laden echt gezien
+        wordt (of een nieuw venster): een wagen die nooit laadt, valt daarna
+        gewoon in de back-off. Eén keer per stop (turned_off_at).
+
+        Meldde de wagen na de start zelf 'charging' (charged_after_start), dan
+        lukte de start wel: pogingen en back-off op nul, zonder de grens.
+        """
+        off_at = guard.turned_off_at
+        if not pg_stopped or off_at is None or rs.pg_stop_seen_at == off_at:
+            return False
+        rs.pg_stop_seen_at = off_at
+        if charged_after_start:
+            rs.start_attempts = 0
+            rs.retry_after = None
+            rs.peak_interrupted = 0
+            return True
+        if rs.peak_interrupted >= SCHEDULE_MAX_START_ATTEMPTS:
+            return True
+        if rs.retry_after is not None:
+            # De back-off van de derde start: die start telt niet mee.
+            rs.retry_after = None
+            rs.start_attempts = SCHEDULE_MAX_START_ATTEMPTS - 1
+            rs.peak_interrupted += 1
+        elif rs.start_attempts:
+            rs.start_attempts -= 1
+            rs.peak_interrupted += 1
+        return True
+
     async def _adjust_current(
         self, entry: ScheduleEntry, rs: ScheduleRunState, guard, current: Optional[float],
-        amps_allowed: Optional[int], allowance: Optional[float], max_a: float,
-        consumption: Optional[float], now: datetime,
+        amps_allowed: Optional[int], allowance: Optional[float], basis: str, max_a: float,
+        now: datetime,
     ) -> str:
         """Verhoog de laadstroom waar mogelijk; geeft de uitleg voor het info-venster terug.
 
@@ -674,11 +772,7 @@ class ScheduleDecider(BaseDecider):
         if cur >= max_a:
             return f"maximum {max_a:.0f} A bereikt"
 
-        own_w = ev.charging_draw_w(dev, now)
-        room = (
-            f"ruimte {allowance:.0f} W (piekgrens − buffer − huisverbruik "
-            f"{consumption - own_w:.0f} W) → {amps_allowed} A"
-        )
+        room = f"ruimte {allowance:.0f} W ({basis}) → {amps_allowed} A"
         hw_min = ev.hw_min_amps(dev)
         if amps_allowed < hw_min:
             return f"{room}; minimum laadstroom is {hw_min:.0f} A — niet verhoogd"
@@ -955,11 +1049,11 @@ class ScheduleDecider(BaseDecider):
         if self._manual_override(dev.entity_id):
             rs.status = "handmatige bediening"
             return changed
-        allowance = self._allowance_w(consumption, 0.0)
-        if allowance is None:
-            rs.status = "wacht op verbruik- of piek-sensor"
+        room = self._allowance(consumption, 0.0, now)
+        if room is None:
+            rs.status = self._no_room_status()
             return changed
-        if dev.power_watts and allowance < dev.power_watts:
+        if dev.power_watts and room[0] < dev.power_watts:
             rs.status = "wacht op piekruimte"
             return changed
         if await self._switch_service(entry, "turn_on"):

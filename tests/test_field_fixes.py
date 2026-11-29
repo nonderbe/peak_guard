@@ -468,3 +468,11 @@ class TestSlowEnergySensor:
         d.note_consumption(_t(49), 200.0)
         b = d._budget(200.0, 4958.0, 100.0, _t(49))
         assert b.allowed_w == pytest.approx(quarter_allowance_w(b.limit_w, 3000 * 60 / 3.6e6, 240))
+
+
+def test_power_averager_restarts_when_time_goes_backwards():
+    avg = PowerAverager()
+    avg.add(_t(0), 1000.0)
+    avg.add(_t(1), 1000.08)
+    assert avg.add(_t(0, 30), 1000.09) is None
+    assert len(avg._samples) == 1

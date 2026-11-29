@@ -63,8 +63,27 @@ class PeakBudget:
         return self.shed_power_w - self.allowed_w
 
     @property
+    def room_limit_w(self) -> float:
+        """Wat er de rest van het kwartier mag lopen voor wie iets bijzet:
+        nooit meer dan de grens zelf, want het loopt het volgende kwartier in."""
+        return min(self.allowed_w, self.limit_w)
+
+    def room_w(self, own_draw_w: float = 0.0) -> float:
+        """Vermogen (W) dat een apparaat mag trekken zonder dat de piek-cascade
+        het meteen weer afsnoeit, met own_draw_w wat het zelf al trekt.
+        Enige definitie van de ruimte om iets aan te zetten of te verhogen:
+        de piekherstel-regel (PeakDecider.check_restore, met own_draw_w = 0)
+        en het laadschema (ScheduleDecider._allowance).
+
+        Het huisverbruik telt op het hoogste van momentaan en het
+        minuutgemiddelde. Vlak na een verlaging of stop zit het vroegere
+        verbruik van dat apparaat nog een minuut in dat gemiddelde: de ruimte
+        is dan bewust iets krapper (één minuut later verhogen, niet een piek)."""
+        return self.room_limit_w - (self.restore_power_w - own_draw_w)
+
+    @property
     def restore_headroom_w(self) -> float:
-        return min(self.allowed_w, self.limit_w) - self.restore_power_w
+        return self.room_w()
 
 
 class PowerAverager:
@@ -79,8 +98,8 @@ class PowerAverager:
             return None
         while self._samples and (ts - self._samples[0][0]).total_seconds() > PEAK_AVG_MAX_WINDOW_S:
             self._samples.popleft()
-        if self._samples and energy_kwh < self._samples[-1][1]:
-            self._samples.clear()      # meter sprong terug: opnieuw beginnen
+        if self._samples and (energy_kwh < self._samples[-1][1] or ts < self._samples[-1][0]):
+            self._samples.clear()      # meter of klok sprong terug: opnieuw beginnen
         avg = None
         # De jongste stand die minstens PEAK_AVG_MIN_WINDOW_S oud is.
         for s_ts, s_e in reversed(self._samples):

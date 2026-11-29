@@ -133,6 +133,8 @@ class PeakGuardController:
             inject_snapshots=self._inject_snapshots,
         )
         self._injection_decider.set_skip_fn(self._schedule_decider.is_controlled)
+        # Het schema start en verhoogt op hetzelfde kwartierbudget als de piek-cascade.
+        self._schedule_decider.set_budget_fn(self._peak_decider.budget_for)
         # Blijvend logboek van thermostaat-ingrepen (airco-bijstelling, uitschakelen).
         self._peak_decider.set_event_log_fn(ClimateEventLog(hass).write)
         self._peak_decider.set_skip_fn(self._schedule_decider.skip_peak_restore)

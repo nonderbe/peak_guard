@@ -109,6 +109,7 @@ def build(entries, *, inject=True, peak=True, peak_w=5000.0):
                   ev_guard=ev_guard, iteration_actions=[], save_fn=save)
     pd = PeakDecider(cascade=peak_cascade, snapshots=peak_snaps, **common)
     pd.set_skip_fn(sd.skip_peak_restore)
+    sd.set_budget_fn(pd.budget_for)            # zoals controller.py
     inj = InjectionDecider(cascade=inject_cascade, snapshots=inject_snaps, **common)
     inj.set_skip_fn(sd.is_controlled)
 
@@ -860,3 +861,210 @@ class TestReviewRegressions:
         await env.tick(2500.0, MON_23 + timedelta(minutes=5))
         assert ("turn_off", SW, None) in services(env)
         assert ("set_value", SOC, 50.0) in services(env)
+
+
+# ═══════════════════════════════════════════════════════════════════════════ #
+#  9. Schema op het kwartierbudget (veldlog 2026-11-28/29)                    #
+# ═══════════════════════════════════════════════════════════════════════════ #
+
+ENERGY = "sensor.energie"
+
+
+def on_budget(env, quarter_start, kwh_so_far):
+    """Energiesensor + kwartierbegin: de piek-cascade stuurt op het budget."""
+    env.peak.config["energy_sensor"] = ENERGY
+    env.peak.set_quarter_baseline_fn(lambda: (quarter_start, 1000.0))
+    env.hass.states.set(ENERGY, str(1000.0 + kwh_so_far))
+
+
+class TestScheduleOnQuarterBudget:
+    """Grens 4900 W: het kwartier mag 1,225 kWh. Na 5 min op 6 kW (0,5 kWh)
+    laat het nog (1,225 − 0,5) / 10 min = 4350 W toe. Huis 2700 W:
+    momentaan zou er 2200 W (8 A) ruimte zijn, op het budget 1650 W (7 A)."""
+
+    async def test_start_uses_the_quarter_budget(self):
+        env = build([entry_dict([WEEKNIGHT])])
+        on_budget(env, MON_23, 0.5)
+        await env.tick(2700.0, MON_23 + timedelta(minutes=5))
+        assert ("turn_on", SW, None) in services(env)
+        assert ("set_value", CUR, 7.0) in services(env)
+        assert ("set_value", CUR, 8.0) not in services(env)
+
+    async def test_peak_does_not_shed_the_charge_it_started(self):
+        env = build([entry_dict([WEEKNIGHT])])
+        on_budget(env, MON_23, 0.5)
+        t = MON_23 + timedelta(minutes=5)
+        await env.tick(2700.0, t)
+        env.hass.states.set(CHG, "charging")
+        env.hass.states.set(CUR, "7")
+        n = len(env.calls)
+        # Huis 2700 W + 7 A × 230 V; een minuut later is het kwartier op 0,572 kWh.
+        env.hass.states.set(ENERGY, str(1000.0 + 0.5 + 4.31 / 60))
+        await env.tick(4310.0, t + timedelta(minutes=1))
+        assert services(env)[n:] == []
+
+    async def test_raise_stops_at_the_quarter_budget(self):
+        """Zaterdag 19:10–19:16: de piek verlaagde, het schema zette terug hoger."""
+        env = build([entry_dict([WEEKNIGHT])])
+        on_budget(env, MON_23, 0.5)
+        env.hass.states.set(SW, "on")
+        env.hass.states.set(CHG, "charging")
+        env.hass.states.set(SOC, "65")
+        env.hass.states.set(CUR, "6")
+        await env.tick(2700.0 + 6 * 230, MON_23 + timedelta(minutes=5))
+        assert ("set_value", CUR, 7.0) in services(env)
+        assert ("set_value", CUR, 8.0) not in services(env)
+        detail = env.sd.status_dict()["sch1"]["detail"]
+        assert "kwartier laat nog 4350 W toe" in detail
+
+    async def test_never_above_the_limit_in_a_light_quarter(self):
+        """Een licht kwartier laat tot 1,5 × de grens toe; het schema blijft
+        onder piekgrens − buffer (de lading loopt het volgende kwartier in)."""
+        env = build([entry_dict([WEEKNIGHT], max_current=16)])
+        on_budget(env, MON_23, 0.0)
+        await env.tick(3000.0, MON_23 + timedelta(minutes=10))
+        # 4900 − 3000 = 1900 W → 8 A (niet de 7350 − 3000 W van het budget)
+        assert ("set_value", CUR, 8.0) in services(env)
+
+    async def test_without_baseline_the_instantaneous_rule(self):
+        env = build([entry_dict([WEEKNIGHT])])
+        await env.tick(2700.0, MON_23 + timedelta(minutes=5))
+        assert ("set_value", CUR, 8.0) in services(env)
+
+    async def test_switch_waits_for_the_quarter_budget(self):
+        env = build([boiler_entry(power=2000)])
+        on_budget(env, MON_23, 0.5)
+        env.hass.states.set(BOILER, "off")
+        await env.tick(2700.0, MON_23 + timedelta(minutes=5))   # 1650 W < 2000 W
+        assert services(env) == []
+        assert env.sd.status_dict()["sch_b"]["status"] == "wacht op piekruimte"
+
+    async def test_no_start_in_an_overspent_quarter(self):
+        """Na 10 min op 9 kW (1,5 kWh > 1,225 kWh) is het kwartier op: wat het
+        nog toelaat is negatief, het schema start niet, ook al is het huis
+        nu stil."""
+        env = build([entry_dict([WEEKNIGHT])])
+        on_budget(env, MON_23, 1.5)
+        await env.tick(500.0, MON_23 + timedelta(minutes=10))
+        assert not any(s == "turn_on" for s, _, _ in services(env))
+        assert env.sd.status_dict()["sch1"]["status"] == "wacht op piekruimte"
+
+    async def test_without_budget_fn_the_schedule_starts_nothing(self):
+        env = build([entry_dict([WEEKNIGHT])])
+        env.sd.set_budget_fn(None)
+        await env.tick(500.0, MON_23)
+        assert not any(s == "turn_on" for s, _, _ in services(env))
+        assert "geen kwartierbudget gekoppeld" in env.sd.status_dict()["sch1"]["status"]
+
+    @pytest.mark.parametrize("consumption", [2700.0, 0.0, -500.0])
+    async def test_one_average_sample_per_tick(self, consumption):
+        """Schema en piek-cascade vragen het budget in dezelfde tick op: de
+        minuutgemiddelde-meting krijgt maar één stand (cache per tijdstip)."""
+        env = build([entry_dict([WEEKNIGHT]), boiler_entry()])
+        on_budget(env, MON_23, 0.5)
+        env.hass.states.set(BOILER, "off")
+        env.peak_snaps[BOILER] = DeviceSnapshot(entity_id=BOILER, original_state="on")
+        await env.tick(consumption, MON_23 + timedelta(minutes=5))
+        assert len(env.peak._averager._samples) == 1
+
+
+# ═══════════════════════════════════════════════════════════════════════════ #
+#  10. Na een piekstop: verouderde 'charging' en startpogingen (veldlog 11/29) #
+# ═══════════════════════════════════════════════════════════════════════════ #
+
+class TestAfterPeakStop:
+    async def _started_then_peak_stopped(self, env, t, *, poll_charging=True):
+        """Het schema start de wagen om t; de piek-cascade stopt hem om t+4.
+        poll_charging: een poll om t+3 meldt 'charging' (blijft na de stop
+        staan tot de volgende poll); anders blijft 'stopped' van vóór de start
+        staan (de piekregel telt dat als ladend)."""
+        env.hass.states.set(CHG, "stopped", reported=t - timedelta(minutes=1))
+        n = len(env.calls)
+        await env.tick(500.0, t)
+        assert ("turn_on", SW, None) in services(env)[n:]
+        if poll_charging:
+            env.hass.states.set(CHG, "charging", reported=t + timedelta(minutes=3))
+        await env.tick(9000.0, t + timedelta(minutes=4))
+        assert ("turn_off", SW, None) in services(env)[n:]
+
+    async def test_no_current_change_to_a_car_the_peak_just_stopped(self):
+        """09:22:05, 12:47:22, za 19:02:56: set_value naar een gestopte wagen."""
+        env = build([entry_dict([WEEKNIGHT])])
+        t = MON_23
+        await self._started_then_peak_stopped(env, t)
+        n = len(env.calls)
+        await env.tick(500.0, t + timedelta(minutes=5))      # laadstatus nog 'charging'
+        assert services(env)[n:] == []
+        assert env.sd.status_dict()["sch1"]["status"] == "wacht na vorige stop"
+        assert env.ev.peak_is_off(tesla()) is True             # stop niet gewist
+        assert env.ev.guard_for(tesla()).last_switch_state is False
+
+    async def test_restart_current_ignores_the_stale_draw(self):
+        """Review: de verouderde 'charging' schat nog 8 A eigen verbruik; dat
+        mag de ruimte bij de herstart niet vergroten."""
+        env = build([entry_dict([WEEKNIGHT], max_current=16)])
+        t = MON_23
+        await self._started_then_peak_stopped(env, t)
+        env.hass.states.set(CUR, "8")
+        n = len(env.calls)
+        await env.tick(3000.0, t + timedelta(minutes=9, seconds=1))   # min-OFF voorbij
+        assert ("turn_on", SW, None) in services(env)[n:]
+        assert ("set_value", CUR, 8.0) in services(env)[n:]           # 1900 W → 8 A
+        assert ("set_value", CUR, 16.0) not in services(env)[n:]
+
+    async def test_manual_restart_after_a_peak_stop_is_seen(self):
+        """Review: een nieuwe melding 'charging' na de stop (app) is echt:
+        het schema stuurt de lading weer en stuurt geen turn_on."""
+        env = build([entry_dict([WEEKNIGHT])])
+        t = MON_23
+        await self._started_then_peak_stopped(env, t)
+        env.hass.states.set(CHG, "charging", reported=t + timedelta(minutes=7),
+                            changed=t + timedelta(minutes=3))
+        n = len(env.calls)
+        await env.tick(500.0, t + timedelta(minutes=8))
+        assert ("turn_on", SW, None) not in services(env)[n:]
+        assert env.ev.guard_for(tesla()).last_switch_state is True
+        assert env.sd.status_dict()["sch1"]["status"].startswith("laden")
+
+    async def test_peak_stop_after_a_reported_charge_is_not_a_failed_start(self):
+        """12:01:20: 'begint niet te laden na 3 pogingen' terwijl hij laadde."""
+        env = build([entry_dict([WEEKNIGHT])])
+        t = MON_23
+        for _ in range(5):
+            await self._started_then_peak_stopped(env, t)
+            env.ev.rate_limiter._call_times.clear()               # loopt op de echte klok
+            t += timedelta(minutes=20)
+        rs = env.sd._run["sch1"]
+        assert rs.retry_after is None and rs.start_attempts == 0
+        assert rs.peak_interrupted == 0
+
+    async def test_peak_stop_before_any_report_is_not_counted_but_bounded(self):
+        """Geen poll tussen start en piekstop: die start telt niet, maar
+        hoogstens 3 keer — een wagen die nooit laadt, valt daarna in de
+        back-off (review)."""
+        env = build([entry_dict([WEEKNIGHT])])
+        t = MON_23
+        for i in range(6):
+            await self._started_then_peak_stopped(env, t, poll_charging=False)
+            env.ev.rate_limiter._call_times.clear()
+            rs = env.sd._run["sch1"]
+            if i < 5:
+                assert rs.retry_after is None, i
+            t += timedelta(minutes=20)
+        assert env.sd._run["sch1"].retry_after is not None
+        assert env.sd._run["sch1"].peak_interrupted == 3
+
+    async def test_starts_that_never_charge_still_back_off(self):
+        """Zonder piekstop telt een start die niet tot laden leidt nog altijd."""
+        env = build([entry_dict([WEEKNIGHT])])
+        t = MON_23
+        for _ in range(3):
+            await env.tick(500.0, t)
+            t += timedelta(minutes=4)
+        await env.tick(500.0, t)
+        assert "nieuwe poging later" in env.sd.status_dict()["sch1"]["status"]
+
+    def test_interruption_bookkeeping_survives_a_restart(self):
+        rs = ScheduleRunState(peak_interrupted=2, pg_stop_seen_at=MON_23)
+        back = ScheduleRunState.from_dict(rs.to_dict())
+        assert back.peak_interrupted == 2 and back.pg_stop_seen_at == MON_23

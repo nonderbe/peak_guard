@@ -96,7 +96,7 @@ class PeakDecider(BaseDecider):
         # Snapshots gewijzigd buiten een async pad (take_over_from_solar):
         # bewaren bij de volgende check_restore.
         self._snapshots_dirty = False
-        self._budget_cache: Optional[Tuple[datetime, float, PeakBudget]] = None
+        self._budget_cache: Optional[Tuple[tuple, PeakBudget]] = None
         # Laatste afschakeling door de cascade (PEAK_SETTLE_S).
         self._last_shed_at: Optional[datetime] = None
         # Per entity: wanneer het herstel bevestigd werd (min_on_s). Gepersisteerd.
@@ -253,8 +253,12 @@ class PeakDecider(BaseDecider):
     def _budget(self, consumption: float, peak: float, buffer: float, now: datetime) -> PeakBudget:
         """Kwartierbudget voor deze cyclus (één keer per tijdstip berekend)."""
         cached = self._budget_cache
-        if cached is not None and cached[0] == now and cached[1] == consumption:
-            return cached[2]
+        # Eén berekening per tijdstip: piek-cascade en laadschema vragen het
+        # budget in dezelfde tick op (zelfde now), de minuutgemiddelde-meting
+        # krijgt zo maar één stand.
+        key = (now, consumption, peak, buffer)
+        if cached is not None and cached[0] == key:
+            return cached[1]
         energy_entity = self.config.get(CONF_ENERGY_SENSOR)
         energy = read_energy_kwh(self.hass, energy_entity)
         reading_ts = self._energy_reading_ts(energy_entity)
@@ -276,8 +280,18 @@ class PeakDecider(BaseDecider):
             q_start, start_energy = baseline
             so_far = max(0.0, energy - start_energy)
         budget = make_budget(peak - buffer, consumption, now, avg_w, q_start, so_far)
-        self._budget_cache = (now, consumption, budget)
+        self._budget_cache = (key, budget)
         return budget
+
+    def budget_for(self, consumption: float, now: datetime) -> Optional[PeakBudget]:
+        """Het kwartierbudget waarop de piek-cascade deze cyclus stuurt, voor
+        het laadschema (zelfde berekening en cache als check/check_restore).
+        None als de piek-sensor onbeschikbaar is."""
+        raw_peak = read_power_w(self.hass, self.config.get(CONF_PEAK_SENSOR))
+        if raw_peak is None:
+            return None
+        buffer = float(self.config.get(CONF_BUFFER_WATTS, DEFAULT_BUFFER_WATTS))
+        return self._budget(consumption, effective_peak_w(raw_peak), buffer, now)
 
     def _energy_reading_ts(self, entity_id: Optional[str]) -> Optional[datetime]:
         """Tijdstip van de laatste melding van de energiesensor (ook zonder
