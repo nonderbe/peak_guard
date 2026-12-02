@@ -1,6 +1,7 @@
 """Peak Guard — __init__.py"""
 
 import logging
+import math
 import os
 from datetime import datetime, timezone
 
@@ -9,6 +10,7 @@ from homeassistant.components.panel_custom import async_register_panel
 from homeassistant.components import frontend
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.loader import async_get_integration
 
@@ -157,6 +159,57 @@ class PeakGuardEventsView(HomeAssistantView):
         return self.json(result)
 
 
+class PeakGuardEvCommandView(HomeAssistantView):
+    """REST endpoint voor de knoppen van een EV-lader op 'Manueel' in het paneel:
+    start, stop en laadstroom gaan via Peak Guard (gelogd, geteld in het
+    API-budget, guard bijgewerkt) in plaats van rechtstreeks naar HA."""
+
+    url = "/api/peak_guard/ev_command"
+    name = "peak_guard:ev_command"
+    requires_auth = True
+
+    async def post(self, request):
+        hass = request.app["hass"]
+        controller = hass.data.get(DOMAIN, {}).get("controller")
+        if not controller:
+            return self.json_message("Peak Guard niet geïnitialiseerd", status_code=503)
+        try:
+            data = await request.json()
+        except Exception:
+            return self.json_message("Ongeldige JSON", status_code=400)
+        if not isinstance(data, dict):
+            return self.json_message("Ongeldige JSON", status_code=400)
+        command = data.get("command")
+        if command not in ("turn_on", "turn_off", "set_current"):
+            return self.json_message(
+                "Ongeldig commando: gebruik 'turn_on', 'turn_off' of 'set_current'",
+                status_code=400,
+            )
+        value = data.get("value")
+        if command == "set_current":
+            try:
+                value = float(value)
+            except (TypeError, ValueError):
+                value = None
+            if value is None or not math.isfinite(value):
+                return self.json_message("'value' moet een getal zijn (A)", status_code=400)
+        try:
+            await controller.async_ev_command(
+                data.get("type", "peak"), str(data.get("device_id", "")), command, value,
+            )
+        except KeyError:
+            return self.json_message("EV-lader niet gevonden", status_code=404)
+        except PermissionError:
+            return self.json_message(
+                "Zet de lader eerst op 'Manueel' om hem zelf te bedienen", status_code=409
+            )
+        except ValueError as err:
+            return self.json_message(str(err), status_code=400)
+        except HomeAssistantError as err:
+            return self.json_message(f"Commando mislukt: {err}", status_code=409)
+        return self.json({"status": "ok"})
+
+
 class PeakGuardSimulateView(HomeAssistantView):
     """REST endpoint voor simulatiemodus: injecteer een kunstmatige verbruikswaarde."""
 
@@ -235,6 +288,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.http.register_view(PeakGuardSimulateView())
     hass.http.register_view(PeakGuardEvLogView())
     hass.http.register_view(PeakGuardEventsView())
+    hass.http.register_view(PeakGuardEvCommandView())
 
     # Frontend panel (eenmalig)
     if not hass.data.get(_PANEL_REGISTERED_KEY):

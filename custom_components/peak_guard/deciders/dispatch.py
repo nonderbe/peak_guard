@@ -32,6 +32,10 @@ async def run_tick(
     """
     # Verklaringen in de status-popup gelden voor deze iteratie.
     peak.ev_guard.begin_tick(now)
+    # Manuele bediening en herstarts buiten Peak Guard om, vóór elke beslissing.
+    peak.ev_guard.sync_user_control(
+        list(getattr(peak, "_cascade", [])) + list(getattr(injection, "_cascade", [])), now
+    )
     peak.set_inject_snapshots(injection.snapshots)
     peak.note_consumption(now, consumption)
     if consumption is None:

@@ -213,6 +213,20 @@ class PeakGuardPanel extends HTMLElement {
     }
   }
 
+  // Start/stop/laadstroom van een EV-lader via Peak Guard (/api/peak_guard/ev_command).
+  async _evCommand(cascadeType, device, command, value = null) {
+    const resp = await this._hass.fetchWithAuth("/api/peak_guard/ev_command", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ type: cascadeType, device_id: device.id, command, value }),
+    });
+    if (!resp.ok) {
+      let msg = `HTTP ${resp.status}`;
+      try { msg = (await resp.json()).message || msg; } catch (e) { /* geen JSON */ }
+      alert(`${device.name}: ${msg}`);
+    }
+  }
+
   // Stille opslag zonder modal sluiten of data herladen (gebruikt voor EV-sync)
   async _saveDevicesRaw(cascadeType, devices) {
     try {
@@ -258,6 +272,8 @@ class PeakGuardPanel extends HTMLElement {
     );
     const simEl = this.shadowRoot.querySelector("#status-consumption-sim");
     if (simEl) simEl.textContent = this._simulationNote();
+    const budgetEl = this.shadowRoot.querySelector("#status-consumption-budget");
+    if (budgetEl) budgetEl.textContent = this._budgetNote();
     setTextAndClass("#status-peak", peak != null ? `${peak.toFixed(0)} W` : "—");
     const rawPeakEl = this.shadowRoot.querySelector("#status-peak-raw");
     if (rawPeakEl) rawPeakEl.textContent = this._rawPeakNote(rawPeak, peak);
@@ -461,6 +477,16 @@ class PeakGuardPanel extends HTMLElement {
     return sim?.active && typeof sim.consumption_w === "number" ? sim.consumption_w : null;
   }
 
+  // Peak Guard stuurt op het kwartierbudget, niet op het momentane verbruik:
+  // vroeg in een rustig kwartier mag het verbruik even boven de piek.
+  // Waarde van de laatste loop (status.peak_budget), ververst bij elke poll.
+  _budgetNote() {
+    const b = this._data?.status?.peak_budget;
+    if (!b || b.allowed_w == null) return "";
+    if (!b.on_budget) return `Momentane regel: grens ${b.limit_w} W`;
+    return `Toegelaten rest kwartier: ${b.allowed_w} W`;
+  }
+
   _simulationNote() {
     return this._simulatedConsumption() != null ? "⚠ Simulatie — echte sensor genegeerd" : "";
   }
@@ -507,6 +533,8 @@ class PeakGuardPanel extends HTMLElement {
             ${consumption != null ? `${consumption.toFixed(0)} W` : "—"}
           </div>
           <div class="sublabel simulation" id="status-consumption-sim">${this._simulationNote()}</div>
+          <div class="sublabel" id="status-consumption-budget"
+            title="Peak Guard grijpt in wanneer het verbruik het kwartiergemiddelde boven de piekgrens zou brengen, niet bij elke kortstondige overschrijding.">${this._budgetNote()}</div>
         </div>
         <div class="status-card">
           <div class="label">Maandpiek</div>
@@ -2592,12 +2620,19 @@ class PeakGuardPanel extends HTMLElement {
     // Toggle aan/uit
     this.shadowRoot.querySelectorAll("[data-action='toggle']").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        const { entity, state } = btn.dataset;
+        const { entity, state, type, index } = btn.dataset;
         if (!entity) return;
         const isOn = state === "on";
         btn.disabled = true;
         try {
-          await this._hass.callService("switch", isOn ? "turn_off" : "turn_on", { entity_id: entity });
+          const dev = this._data?.[type]?.[parseInt(index)];
+          if (dev?.action_type === "ev_charger") {
+            // EV via Peak Guard: gelogd, geteld in het API-budget, en Peak Guard
+            // weet dat de gebruiker (en niet hijzelf) de wagen startte of stopte.
+            await this._evCommand(type, dev, isOn ? "turn_off" : "turn_on");
+          } else {
+            await this._hass.callService("switch", isOn ? "turn_off" : "turn_on", { entity_id: entity });
+          }
           // Kleine vertraging zodat HA de state kan bijwerken, dan re-render
           setTimeout(() => this._render(), 800);
         } catch (e) {
@@ -2619,7 +2654,12 @@ class PeakGuardPanel extends HTMLElement {
         const { entity } = slider.dataset;
         if (!entity) return;
         try {
-          await this._hass.callService("number", "set_value", { entity_id: entity, value: parseFloat(slider.value) });
+          const dev = this._data?.[type]?.[parseInt(idxStr)];
+          if (dev?.action_type === "ev_charger") {
+            await this._evCommand(type, dev, "set_current", parseFloat(slider.value));
+          } else {
+            await this._hass.callService("number", "set_value", { entity_id: entity, value: parseFloat(slider.value) });
+          }
         } catch (e) {
           console.error("Peak Guard set-ampere fout:", e);
         }

@@ -233,6 +233,7 @@ class PeakGuardController:
                 "interval_s":   max(float(self.config.get(CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL)), 60.0),
                 **self._ev_guard_decider.status_dict(),
                 "schedule":     self._schedule_decider.status_dict(),
+                "peak_budget":  self.peak_budget_status(),
             },
             "simulation": {
                 "active":        self._simulation_consumption is not None,
@@ -292,6 +293,30 @@ class PeakGuardController:
     # ------------------------------------------------------------------ #
     #  EV state-change listeners                                           #
     # ------------------------------------------------------------------ #
+
+    async def async_ev_command(
+        self, cascade_type: str, device_id: str, command: str, value=None,
+    ) -> None:
+        """Start/stop/laadstroom vanuit het paneel, via Peak Guard (gelogd en
+        geteld, guard bijgewerkt). KeyError als de lader niet bestaat."""
+        cascade = self.inject_cascade if cascade_type == "inject" else self.peak_cascade
+        device = next(
+            (d for d in cascade if d.id == device_id and isinstance(d, EVChargerDevice)),
+            None,
+        )
+        if device is None:
+            raise KeyError(device_id)
+        if not device.manual_override:
+            # Op 'Automatisch' stuurt Peak Guard zelf (snapshots, herstel): een
+            # losse start/stop zou daarmee botsen. Het paneel toont de knoppen
+            # enkel op 'Manueel'.
+            raise PermissionError(device.name)
+        await self._ev_guard_decider.manual_command(device, command, value)
+        self.trigger_wakeup()
+
+    def peak_budget_status(self) -> Optional[dict]:
+        """Het kwartierbudget van de laatste cyclus, voor het paneel."""
+        return self._peak_decider.budget_status()
 
     def trigger_wakeup(self) -> None:
         """Wek de monitoring loop onmiddellijk op, zonder te wachten op het interval."""

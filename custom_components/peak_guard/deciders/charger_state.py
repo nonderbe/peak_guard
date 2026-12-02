@@ -265,6 +265,46 @@ class ChargerView:
             and (reported - stopped).total_seconds() >= EV_STALE_REPORT_GRACE_S
         )
 
+    def restarted_after_pg_stop(self, now: datetime) -> bool:
+        """Peak Guard stopte de wagen en startte hem niet opnieuw, maar een
+        melding van na die stop zegt dat hij weer laadt: manueel herstart (app,
+        HA, paneel) of de stop werkte niet (veldlog 2026-12-02).
+
+        Na de stop: de schakelaar ging 'on' (last_changed na de stop), of de
+        laadstatus is 'charging'/'starting' en veranderde na de stop of werd
+        minstens EV_STALE_REPORT_GRACE_S erna (opnieuw) gemeld — de tegenhanger
+        van stale_charging_after_stop. Niet in de eerste
+        PEAK_RESTART_CONFIRM_S na de stop (just_stopped_by_pg): een Tesla
+        meldt dan vaak nog de toestand van vóór de stop.
+        """
+        guard = self._guard()
+        if not self.stopped_by_pg_not_restarted() or guard.turned_off_at is None:
+            return False
+        if self.just_stopped_by_pg(now):
+            return False
+        stopped = guard.turned_off_at
+        charge_state, st = self.charge_state_with_state()
+        sw = self.hass.states.get(sw_key(self.device))
+        if (
+            sw is not None and sw.state == "on"
+            # Een gekende laadstatus die niet 'laden' zegt (vol, uitgeplugd,
+            # gestopt) wint: een Tesla-schakelaar kan 'on' gaan zonder te laden.
+            and (not charge_state or charge_state in ("charging", "starting"))
+        ):
+            changed = getattr(sw, "last_changed", None)
+            if isinstance(changed, datetime) and changed > stopped:
+                return True
+        if charge_state not in ("charging", "starting"):
+            return False
+        reported = getattr(st, "last_reported", None) or getattr(st, "last_updated", None)
+        changed = getattr(st, "last_changed", None) or reported
+        if isinstance(changed, datetime) and changed > stopped:
+            return True
+        return (
+            isinstance(reported, datetime)
+            and (reported - stopped).total_seconds() >= EV_STALE_REPORT_GRACE_S
+        )
+
     def charging_reported_since(self, since: Optional[datetime]) -> bool:
         """De laadstatus werd 'charging'/'starting' na since (last_changed):
         de wagen meldde zelf dat hij laadde."""

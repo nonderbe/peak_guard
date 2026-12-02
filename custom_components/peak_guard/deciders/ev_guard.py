@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Dict, Optional
 
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.util import dt as dt_util
 
 from ..const import (
     EV_API_BUDGET_RESERVE,
@@ -62,6 +63,7 @@ from ..models import (
     EV_RATE_LIMIT_WINDOW_S,
     EV_CMD_MAX_RETRIES,
     EV_CMD_RETRY_DELAY_S,
+    EV_SENSOR_STALE_S,
     EV_WAKE_COOLDOWN_S,
     EV_WAKE_TIMEOUT_S,
 )
@@ -70,6 +72,14 @@ if TYPE_CHECKING:
     from ..avoided_peak_tracker import PeakAvoidTracker, SolarShiftTracker
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def dt_local_hm(ts: datetime) -> str:
+    """Tijdstip als lokale HH:MM, voor verklaringen in het paneel."""
+    try:
+        return dt_util.as_local(ts).strftime("%H:%M")
+    except Exception:  # noqa: BLE001 — enkel tekst
+        return ts.strftime("%H:%M UTC")
 
 # Een apparaat dat elke cyclus een onverwachte fout geeft: stacktrace en
 # paneelwaarschuwing hoogstens zo vaak.
@@ -277,6 +287,132 @@ class EVGuard:
         if guard is None or guard.turned_off_at is None or not guard.turned_off_by_pg:
             return 0.0
         return max(0.0, EV_MIN_OFF_DURATION_S - (now - guard.turned_off_at).total_seconds())
+
+    # ------------------------------------------------------------------ #
+    #  Bediening door de gebruiker                                         #
+    # ------------------------------------------------------------------ #
+
+    def sync_user_control(self, devices, now: datetime) -> None:
+        """Begin van elke tick (run_tick): wat de gebruiker buiten Peak Guard om deed.
+
+        - Staan alle cascade-kopieën van een wagen op 'Manueel', dan beheert
+          Peak Guard hem niet: zijn eigen stop en stroom vergeet hij, zodat hij
+          bij 'Automatisch' vertrekt van wat de gebruiker intussen deed
+          (anders blijft een eigen stop van vóór de manuele periode gelden en
+          wordt een lopende lading nooit meer afgeschakeld).
+        - Anders: een wagen die Peak Guard stopte en die volgens een latere
+          melding weer laadt (ChargerView.restarted_after_pg_stop), geldt niet
+          langer als 'gestopt door Peak Guard' — de piek-cascade mag hem weer
+          verlagen of stoppen (veldlog 2026-12-02: een manuele herstart in de
+          app werd nooit meer afgeschakeld).
+        """
+        by_switch: Dict[str, list] = {}
+        for d in devices:
+            if isinstance(d, EVChargerDevice):
+                by_switch.setdefault(sw_key(d), []).append(d)
+        for key, copies in by_switch.items():
+            guard = self.find_guard(copies[0])
+            if guard is None:
+                continue
+            if all(c.manual_override for c in copies):
+                self._release_to_user(key, guard, copies[0])
+                continue
+            if self.view(copies[0]).restarted_after_pg_stop(now):
+                guard.last_switch_state = None
+                guard.turned_off_by_pg = False
+                guard.restarted_outside_pg = True
+                guard.state = EVState.CHARGING
+                self._warn(
+                    "Peak Guard EV: '%s' laadt weer na een stop door Peak Guard "
+                    "(manueel herstart, of de stop werkte niet) — Peak Guard beheert "
+                    "de lading opnieuw",
+                    copies[0].name,
+                )
+                for c in copies:
+                    self.set_hold(
+                        c.id, "manual_restart",
+                        "Peak Guard stopte deze wagen, maar hij meldt sindsdien weer te "
+                        "laden (manueel herstart of de stop werkte niet). De lading wordt "
+                        "weer beheerd: bij een piek verlaagt of stopt Peak Guard hem opnieuw.",
+                    )
+
+    def _release_to_user(self, key: str, guard: EVDeviceGuard, device: EVChargerDevice) -> None:
+        """Manuele bediening: vergeet wat Peak Guard zelf stuurde (stop, stroom, start)."""
+        if (
+            guard.last_switch_state is None and not guard.turned_off_by_pg
+            and guard.last_sent_amps is None and guard.last_current_update is None
+            and not guard.restarted_outside_pg
+        ):
+            return
+        guard.last_switch_state = None
+        guard.turned_off_by_pg = False
+        guard.last_sent_amps = None
+        guard.last_current_update = None
+        guard.restarted_outside_pg = False
+        # charge_started / charging_confirmed blijven: dat zijn feiten over de
+        # wagen (ook een start via de paneelknop), een turn_off wist ze zelf.
+        self._solar_stop.pop(key, None)
+        _LOGGER.info(
+            "Peak Guard EV: '%s' op manuele bediening — eigen stop/stroom vergeten",
+            device.name,
+        )
+
+    async def manual_command(
+        self,
+        device: EVChargerDevice,
+        command: str,
+        value: Optional[float] = None,
+        now: Optional[datetime] = None,
+    ) -> None:
+        """Start, stop of laadstroom vanuit het paneel (knoppen bij 'Manueel').
+
+        Loopt via _svc, zodat de call gelogd en geteld wordt zoals elke andere
+        EV-call, en werkt de guard bij: een start van de gebruiker is geen stop
+        door Peak Guard meer, en telt als net gestart (een verouderde
+        'stopped' houdt de piek-cascade dan niet tegen). Een geweigerde
+        turn_on met 'is_charging' betekent dat de wagen al laadt.
+        Raises HomeAssistantError (ook EVCallBlocked) of ValueError.
+        """
+        if now is None:
+            now = datetime.now(timezone.utc)
+        guard = self.guard_for(device)
+        sw = sw_key(device)
+        self._log_ctx = {
+            "charge_state": self._charge_state(device), "device": device.name,
+            "cascade": "manual", "surplus_w": 0,
+        }
+        if command == "turn_on":
+            try:
+                await self._svc("switch", "turn_on", {"entity_id": sw})
+            except HomeAssistantError as err:
+                if "is_charging" not in str(err):
+                    raise
+                self.confirm_charging(device)
+            else:
+                self.note_charge_start(device, now)
+            guard.last_switch_state = None
+            guard.turned_off_by_pg = False
+            guard.turned_on_at = now
+            guard.state = EVState.CHARGING
+        elif command == "turn_off":
+            await self._svc("switch", "turn_off", {"entity_id": sw})
+            # Geen 'gestopt door Peak Guard': de piek-cascade mag een latere
+            # herstart (app) gewoon weer afschakelen, het herstel start hem niet.
+            guard.last_switch_state = None
+            guard.turned_off_by_pg = False
+            guard.state = EVState.IDLE
+        elif command == "set_current":
+            if not device.current_entity or value is None:
+                raise ValueError("geen stroom-entity of waarde")
+            lo = float(device.min_value if device.min_value is not None else DEFAULT_EV_MIN_AMPERE)
+            hi = float(device.max_value if device.max_value is not None else DEFAULT_EV_MAX_AMPERE)
+            amps = float(max(lo, min(hi, round(float(value)))))
+            await self._svc("number", "set_value", {"entity_id": device.current_entity, "value": amps})
+            guard.last_sent_amps = amps
+            guard.last_current_update = now
+        else:
+            raise ValueError(f"onbekend commando '{command}'")
+        _LOGGER.info("Peak Guard EV: '%s' manueel commando %s %s", device.name, command, value or "")
 
     def _reset_debounce(self, guard: EVDeviceGuard) -> None:
         """Wis de surplus-geschiedenis en reset de wallclock debounce-timer."""
@@ -533,6 +669,12 @@ class EVGuard:
         else:
             if domain == "switch" and service == "turn_off":
                 self._memory.forget_on_turn_off(data.get("entity_id"))
+                # Elke geslaagde stop (piek, solar, schema, kabel, paneel)
+                # beëindigt een herstart buiten Peak Guard om: anders telt een
+                # nog verouderde 'charging' de gestopte wagen als 'aan'.
+                _g = self._by_switch.get(data.get("entity_id"))
+                if _g is not None:
+                    _g.restarted_outside_pg = False
                 # Gestopt: een volgende sessie bevestigt opnieuw. Een mislukte
                 # stop houdt de bevestiging (meteen opnieuw proberen).
                 self._solar_stop.pop(data.get("entity_id"), None)
@@ -1663,9 +1805,18 @@ class EVGuard:
 
         # Schakelaar, of bij 'unknown'/'unavailable' de status-sensor of de
         # laadstatus: zie ChargerView.switch_on_for_apply.
-        sw_on = self.view(device).switch_on_for_apply(
+        _view = self.view(device)
+        sw_on = _view.switch_on_for_apply(
             sw_state, now or datetime.now(timezone.utc)
         )
+        _g = self.find_guard(device)
+        if _g is not None and _g.restarted_outside_pg:
+            if _view.observed_charging():
+                # Herstart buiten Peak Guard om (sync_user_control): de
+                # schakelaar kan nog Peak Guards eigen 'off' tonen.
+                sw_on = True
+            else:
+                _g.restarted_outside_pg = False
 
         current_a: Optional[float] = None
         cur_state = None
@@ -1733,6 +1884,31 @@ class EVGuard:
     #  Peak-cascade pad                                                    #
     # ------------------------------------------------------------------ #
 
+    def _hold_pg_stopped(self, device: EVChargerDevice, guard: EVDeviceGuard, now: datetime) -> None:
+        """Verklaring: piekpad slaat een wagen over die Peak Guard zelf stopte."""
+        mins = (
+            f" {max(0.0, (now - guard.turned_off_at).total_seconds()) / 60:.0f} min geleden"
+            if guard.turned_off_at is not None else ""
+        )
+        cs, st = self.view(device).charge_state_with_state()
+        seen = ""
+        if st is not None:
+            rep = getattr(st, "last_reported", None) or getattr(st, "last_updated", None)
+            if isinstance(rep, datetime):
+                seen = f", laatst gemeld {dt_local_hm(rep)}"
+        self.set_hold(
+            device.id, "peak_already_stopped",
+            f"Niet afgeschakeld: Peak Guard stopte deze wagen zelf{mins} en zag sindsdien "
+            f"geen melding dat hij weer laadt (laadstatus '{cs or '?'}'{seen}). Een herstart "
+            f"in de app ziet Peak Guard pas bij de volgende poll van de integratie.",
+        )
+
+    def _hold_rate_block(self, device: EVChargerDevice) -> None:
+        self.set_hold(
+            device.id, "rate_limit",
+            f"Niet verlaagd: {self.last_rate_block or 'API-limiet bereikt'}.",
+        )
+
     async def _apply_peak(
         self,
         device: EVChargerDevice,
@@ -1755,6 +1931,14 @@ class EVGuard:
             _LOGGER.debug(
                 "Peak Guard EV peak: '%s' overgeslagen — EV laadt niet", device.name
             )
+            _sw_now = self.hass.states.get(sw_entity)
+            self.set_hold(
+                device.id, "peak_not_on",
+                f"Niet afgeschakeld: de laadschakelaar staat "
+                f"'{_sw_now.state if _sw_now is not None else '?'}', dus Peak Guard gaat "
+                f"ervan uit dat de wagen niet laadt. Een start buiten Peak Guard om (app) "
+                f"ziet hij pas wanneer de wagen dat meldt (volgende poll van de integratie).",
+            )
             return excess
         view = self.view(device)
         charge_state = view.charge_state()
@@ -1773,6 +1957,7 @@ class EVGuard:
             # blijft 'unknown', de status-fallback zegt dan 'aan'): niets af te
             # schakelen. Enkel een laadstatus 'charging' (manueel herstart) telt.
             self.last_skip_reason = "al gestopt door Peak Guard"
+            self._hold_pg_stopped(device, guard, now)
             return excess
         if view.peak_not_charging(now):
             # De piek is hier de enige rem (het schema verlaagt niet zelf):
@@ -1782,6 +1967,11 @@ class EVGuard:
             # apply_action of een 'on'-schakelaar mag hier geen vermogen tellen
             # dat er niet is — anders worden de apparaten erachter niet afgeschakeld.
             self.last_skip_reason = f"laadt niet (laadstatus {charge_state})"
+            self.set_hold(
+                device.id, "peak_not_charging",
+                f"Niet afgeschakeld: de laadstatus is '{charge_state}' — de wagen laadt "
+                f"niet, er valt niets af te schakelen.",
+            )
             _LOGGER.debug(
                 "Peak Guard EV peak: '%s' overgeslagen — laadstatus '%s'", device.name, charge_state
             )
@@ -1806,9 +1996,11 @@ class EVGuard:
                     device.name,
                 )
                 self.last_skip_reason = "al gestopt door Peak Guard"
+                self._hold_pg_stopped(device, guard, now)
                 return excess
 
             if not self._rate_check(device.name, "turn_off voor piekbeperking", reducing=True):
+                self._hold_rate_block(device)
                 return excess
 
             turn_off_ok = False
@@ -1869,6 +2061,7 @@ class EVGuard:
             )
             guard.state           = EVState.IDLE
             guard.last_switch_state = False
+            guard.restarted_outside_pg = False
             guard.turned_off_at   = now
             guard.turned_off_by_pg = True
             guard.last_sent_amps  = min_a
@@ -1897,17 +2090,28 @@ class EVGuard:
             )
             return excess - actual_reduction_w
 
+        # Geen hysteresis tegen last_sent_amps (veldlog 2026-12-02): de wagen
+        # meldde 8 A na een manuele start, Peak Guard had zelf 5 A gestuurd en
+        # 8 → 5 A werd overgeslagen als "te klein verschil" maar wel als
+        # afgeschakeld geteld. Enkel overslaan als Peak Guard net precies deze
+        # waarde stuurde en de stroom-entity sindsdien niets nieuws meldde
+        # (een trage sensor toont dan nog de oude stroom): anders elke 20 s
+        # dezelfde set_value tot de sensor als verouderd geldt.
         if (
             guard.last_sent_amps is not None
-            and abs(new_a - guard.last_sent_amps) < EV_HYSTERESIS_AMPS
+            and guard.last_current_update is not None
+            and new_a == int(guard.last_sent_amps)
+            and (now - guard.last_current_update).total_seconds() < EV_SENSOR_STALE_S
         ):
-            _LOGGER.debug(
-                "Peak Guard EV peak: '%s' set_value OVERGESLAGEN wegens hysteresis "
-                "(%d A → %d A, delta=%.1f A < %.1f A drempel)",
-                device.name, int(guard.last_sent_amps), new_a,
-                abs(new_a - guard.last_sent_amps), EV_HYSTERESIS_AMPS,
-            )
-            return excess - actual_reduction_w
+            _cur_st = self.hass.states.get(cur_entity)
+            _cur_upd = getattr(_cur_st, "last_updated", None) if _cur_st is not None else None
+            if not (isinstance(_cur_upd, datetime) and _cur_upd > guard.last_current_update):
+                _LOGGER.debug(
+                    "Peak Guard EV peak: '%s' set_value %d A OVERGESLAGEN — net zelf "
+                    "gestuurd, stroom-entity meldde nog niets nieuws",
+                    device.name, new_a,
+                )
+                return excess - actual_reduction_w
 
         if guard.last_current_update is not None:
             elapsed = (now - guard.last_current_update).total_seconds()
@@ -1917,11 +2121,17 @@ class EVGuard:
                     "update-interval (%.0f s geleden, minimum %.0f s)",
                     device.name, elapsed, EV_MIN_UPDATE_INTERVAL_S,
                 )
+                self.set_hold(
+                    device.id, "update_interval",
+                    f"Laadstroom {elapsed:.0f} s geleden aangepast; de volgende aanpassing "
+                    f"naar {new_a} A mag na {EV_MIN_UPDATE_INTERVAL_S:.0f} s.",
+                )
                 return excess - actual_reduction_w
 
         if not self._rate_check(
             device.name, f"set_value peak {int(eff_current_a)} → {new_a} A", reducing=True
         ):
+            self._hold_rate_block(device)
             return excess   # niet verlaagd: de cascade moet verder naar het volgende apparaat
 
         try:

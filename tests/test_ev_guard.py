@@ -330,20 +330,21 @@ class TestApplyActionPeak:
         assert set_calls[0]["data"]["value"] == 11.0
         assert not self.hass.services.has_call("turn_off")
 
-    async def test_hysteresis_skips_small_current_change(self):
+    async def test_reduction_not_skipped_by_stale_last_sent_amps(self):
         """
-        Δ < 1 A → set_value OVERGESLAGEN wegens hysteresis.
-        16 A @ 230 V, excess 100 W → new_a = floor((3680 - 100) / 230) = floor(15.56) = 15 A
-        last_sent_amps = 15.6 → |15 - 15.6| = 0.6 < 1 A hysteresis
+        Veldlog 2026-12-02: de wagen meldt 16 A (manueel gestart), Peak Guard
+        stuurde zelf ooit 10 A. excess 1 500 W → new_a = floor((3680 − 1500) / 230)
+        = 9 A. Vroeger: |9 − 10| < 1 A hysteresis → overgeslagen maar wel als
+        afgeschakeld geteld. Nu: set_value 9 A.
         """
         self.hass.states.set("switch.tesla_charge", "on")
         self.hass.states.set("number.tesla_charge_current", "16")
         guard = self.ev_guard.get_guard(self.device.id)
-        guard.last_sent_amps = 15.6  # dicht bij nieuwe waarde van 15 A
-        await self._apply_peak(100.0)
-        assert not self.hass.services.has_call("set_value"), (
-            "set_value mag niet worden aangeroepen bij delta < 1 A"
-        )
+        guard.last_sent_amps = 10.0
+        result = await self._apply_peak(1500.0)
+        set_calls = self.hass.services.calls_for("set_value")
+        assert set_calls and set_calls[0]["data"]["value"] == 9.0
+        assert result == pytest.approx(1500.0 - 7 * 230)
 
 
 # ═══════════════════════════════════════════════════════════════════════════ #

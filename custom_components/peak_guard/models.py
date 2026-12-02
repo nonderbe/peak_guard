@@ -93,6 +93,10 @@ class EVDeviceGuard:
     wake_cooldown_until: Optional[datetime] = None
     last_known_home: Optional[bool] = None  # True/False zodra locatie ooit gekend was; None = nooit gezien
     scheduled: bool = False  # True zolang het laadschema de lader aanstuurt
+    # v1.9.16: herstart buiten Peak Guard om gezien na een eigen stop; het
+    # piekpad telt de wagen dan als 'aan' ook als de (optimistische)
+    # schakelaar nog 'off' meldt, zolang de laadstatus 'charging' zegt.
+    restarted_outside_pg: bool = False
 
 
 # ──────────────────────────────────────────────────────────────────────────── #

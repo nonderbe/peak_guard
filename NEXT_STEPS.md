@@ -1,6 +1,6 @@
 # Peak Guard — Next Steps
 
-Updated: 2026-11-16 (v1.9.8).
+Updated: 2026-12-03 (v1.9.16, not yet released).
 
 ## Status Legend
 - ✅ Done
@@ -196,6 +196,20 @@ v1.9.3 released and installed on HA 2026-10-24 12:00 CEST; monitoring running.
 | L2 | Restored pending peak measurement can be stale after a restart within the save minute (drop pendings without peak snapshot) | ✅ (v1.9.8) |
 | L3 | A device that raises every tick adds a GUI warning every tick (dedup) | ✅ (v1.9.8) |
 | M1 | Watch the EV API log (`charge_state` per call) for `turn_on` sent while charging / refused with `is_charging` | ⏳ |
+
+## Tesla over Bluetooth: `tesla_ble_mqtt` add-on (owner's choice 2026-12-03, to look into later)
+
+Why: Tesla Fleet polls about every 10 min, and Peak Guard steers on that picture. Field log 2026-12-02: a restart in the app was invisible for up to 10 min, and a peak "reduction" from a stale 8 A was really a raise from the 5 A the owner had set. A local BLE link can poll often, without using the Tesla API quota.
+
+- Add-on: [tesla_ble_mqtt](https://github.com/iainbullock/tesla_ble_mqtt_docker) (also packaged as the tesla-local-control HA add-on). Uses the HA host's Bluetooth (or an ESPHome BLE proxy) and Tesla's vehicle-command protocol, publishes entities over MQTT (needs the Mosquitto broker).
+- To check first: is the car within BLE range of the HA host / a proxy in the garage; which entities it exposes (charge switch, charge current number, charging state, charger current/power, SoC, charge limit) and how often it can poll without draining the 12 V battery or keeping the car awake; does it wake a sleeping car; pairing the key (tap the key card on the console); stability (recent issues/commits).
+- In Peak Guard: point the Tesla device's entities (switch, current, charge state, SoC limit, battery, wake button) at the BLE entities, keeping Tesla Fleet as a fallback where BLE lacks something. Then re-check the stale-state rules (`EV_STALE_*`, `restarted_after_pg_stop`, `EV_SENSOR_STALE_S`) and the API budget (BLE calls don't count against the Tesla quota — maybe a separate, looser limit).
+- Alternatives considered: ESPHome on an ESP32 (yoziru/esphome-tesla-ble, PedroKTFC fork); Teslemetry with BLE in beta (different integration, entities would change).
+
+## Open decisions (2026-12-03)
+
+- Disabling a schedule entry mid-window stops the car (window close). Field case 2026-12-02: the owner disabled it to keep charging into the morning. Option: release without stopping (car stays under peak control).
+- On-demand refresh of the Tesla charge state (`homeassistant.update_entity`) after a Peak Guard start/stop: one API call each; probably moot once BLE is in.
 
 ## How to resume
 

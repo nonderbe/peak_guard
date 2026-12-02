@@ -283,6 +283,21 @@ class PeakDecider(BaseDecider):
         self._budget_cache = (key, budget)
         return budget
 
+    def budget_status(self) -> Optional[dict]:
+        """Het laatst berekende kwartierbudget (paneel: waarom wel of geen
+        ingreep terwijl het momentane verbruik boven de piek ligt)."""
+        cached = self._budget_cache
+        if cached is None:
+            return None
+        (ts, _consumption, _peak, _buffer), b = cached
+        return {
+            "ts":        ts.isoformat() if isinstance(ts, datetime) else None,
+            "limit_w":   round(b.limit_w),
+            "allowed_w": round(b.allowed_w),
+            "avg_w":     round(b.avg_w) if b.avg_w is not None else None,
+            "on_budget": b.on_budget,
+        }
+
     def budget_for(self, consumption: float, now: datetime) -> Optional[PeakBudget]:
         """Het kwartierbudget waarop de piek-cascade deze cyclus stuurt, voor
         het laadschema (zelfde berekening en cache als check/check_restore).
